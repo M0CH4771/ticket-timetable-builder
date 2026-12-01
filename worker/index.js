@@ -238,6 +238,30 @@ async function fetchGeminiWithRetry(url, options, maxAttempts = 3) {
   }
   throw lastError || new Error("Gemini APIへの接続に失敗しました。");
 }
+const DEFAULT_GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"];
+function geminiModels(env) {
+  const custom = String(env?.GEMINI_MODELS || "").split(",").map(x => x.trim()).filter(x => /^[a-z0-9.\-]+$/i.test(x));
+  return custom.length ? custom : DEFAULT_GEMINI_MODELS;
+}
+// 混雑(503)・上限(429)・モデルなし(404)などのとき、次のモデルに切り替えて再試行する
+async function fetchGeminiWithFallback(models, options) {
+  const switchable = new Set([404, 429, 500, 502, 503, 504]);
+  let lastResponse, lastError;
+  for (let i = 0; i < models.length; i++) {
+    const url = "https://generativelanguage.googleapis.com/v1beta/models/" + models[i] + ":generateContent";
+    try {
+      const response = await fetchGeminiWithRetry(url, options, i === 0 ? 3 : 2);
+      if (response.ok || !switchable.has(response.status) || i === models.length - 1) return response;
+      console.warn("Gemini model fallback", models[i], response.status);
+      lastResponse = response;
+    } catch (error) {
+      lastError = error;
+      if (i === models.length - 1) throw error;
+    }
+  }
+  if (lastResponse) return lastResponse;
+  throw lastError || new Error("Gemini APIへの接続に失敗しました。");
+}
 async function handleTimetableOcr(request, env) {
   const headers = { ...corsHeaders(request), "Cache-Control": "no-store" };
   const origin = request.headers.get("origin");
@@ -286,7 +310,7 @@ async function handleTimetableOcr(request, env) {
   const parts = [{ text: prompt }, ...posters.map(image => ({ inlineData: { mimeType: image.mimeType, data: image.data } }))];
   let response, result;
   try {
-    response = await fetchGeminiWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent", {
+    response = await fetchGeminiWithFallback(geminiModels(env), {
       method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
@@ -314,7 +338,7 @@ async function handleTimetableOcr(request, env) {
           ? "Gemini APIがリクエストを受け付けませんでした。画像形式やAPIリクエストの設定を確認してください。" + (detail ? " 詳細: " + detail : "")
           : response.status === 404
             ? "Geminiのモデルが見つからないか、このAPIで利用できません。Workerを最新コードに更新してください。" + (detail ? " 詳細: " + detail : "")
-            : "Gemini APIで一時的なエラーが発生しました。少し時間をおいて再試行してください。" + (detail ? " 詳細: " + detail : "");
+            : (response.status === 503 ? "Gemini APIが混雑しています（予備モデルも含めて応答がありませんでした）。1〜2分おいて再試行してください。" : "Gemini APIで一時的なエラーが発生しました。少し時間をおいて再試行してください。") + (detail ? " 詳細: " + detail : "");
     return Response.json({ message }, { status: code, headers });
   }
   const text = result.candidates?.[0]?.content?.parts?.map(part => part.text || "").join("") || "";

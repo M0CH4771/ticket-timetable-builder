@@ -34,7 +34,7 @@ GitHub Pages: https://m0ch4771.github.io/ticket-timetable-builder/
 
 ## 高精度OCRのAPI設定
 
-GitHub Pagesは画面を配信し、Cloudflare WorkerがTicketDiveの取得とOCR API呼び出しを担当します。OCRはCloud Vision（最大3枚）とGemini 3.6 Flash（最大3枚をまとめて1リクエスト）を組み合わせます。Cloud Visionが未設定・エラー時はGemini単独で動作します。確信度が低い行や出演者名候補と一致しない行は黄色で表示し、手動確認してください。
+GitHub Pagesは画面を配信し、Cloudflare WorkerがTicketDiveの取得とOCR API呼び出しを担当します。OCRはCloud Vision（最大3枚）とGemini 3.6 Flash（最大3枚をまとめて1リクエスト）を組み合わせます。Geminiが混雑（503）・上限（429）などで応答しない場合は、gemini-3.7-flash → gemini-3.5-flash → gemini-3.5-flash-lite の順に自動で切り替えます。使うモデルと順番は、Workerの環境変数 GEMINI_MODELS にカンマ区切りで指定すると変更できます。Cloud Visionが未設定・エラー時はGemini単独で動作します。確信度が低い行や出演者名候補と一致しない行は黄色で表示し、手動確認してください。
 
 ### 無料枠
 
