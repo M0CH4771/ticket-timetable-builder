@@ -222,13 +222,54 @@ async function fetchPosterImage(raw, requestUrl) {
   if (buffer.byteLength > 6_000_000) throw new Error("画像サイズが大きすぎます。");
   return { mimeType: type.split(";")[0], data: bytesToBase64(buffer) };
 }
-async function fetchGeminiWithRetry(url, options, maxAttempts = 3) {
+// Only accept a complete, unambiguous schedule from literal OCR text.
+function exactVisionSchedule(texts, artists) {
+  const names = artists.filter(x => !/特典会/.test(x));
+  if (!names.length || names.length > 60) return null;
+  const nameKey = s => String(s).normalize("NFKC").replace(/[‐‑‒–—―−]/g,"-").replace(/\s+/g,"").toLowerCase();
+  const keys = new Map(names.map(name => [nameKey(name),name]));
+  if (keys.size !== names.length) return null;
+  const range = /\b([01]?\d|2[0-3])[:：]([0-5]\d)\s*[-~〜～－‐‑‒–—―−]\s*([01]?\d|2[0-3])[:：]([0-5]\d)\b/g;
+  const matches = new Map();
+  for (const raw of texts) {
+    const lines=String(raw||"").normalize("NFKC").split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+    for(let i=0;i<lines.length;i++){
+      const line=lines[i];
+      if(/並行|物販|特典会|終演後|販売|受付/.test(line))continue;
+      const times=[...line.matchAll(range)];
+      if(times.length!==1)continue;
+      const m=times[0], rest=line.slice(m.index+m[0].length).trim();
+      let group=keys.get(nameKey(rest));
+      if(!group && !rest && i+1<lines.length)group=keys.get(nameKey(lines[i+1]));
+      if(!group)continue;
+      const start=m[1].padStart(2,"0")+":"+m[2],end=m[3].padStart(2,"0")+":"+m[4];
+      const minutes=(+m[3]*60+ +m[4])-(+m[1]*60+ +m[2]);
+      if(minutes<1 || minutes>240)return null;
+      const old=matches.get(group);
+      if(old&&(old.start!==start||old.end!==end))return null;
+      matches.set(group,{start,end,group,minutes,confidence:.85,needsReview:true});
+    }
+  }
+  if(matches.size!==names.length)return null;
+  const rows=[...matches.values()].sort((a,b)=>a.start.localeCompare(b.start));
+  if(rows.some((r,i)=>i>0&&rows[i-1].end>r.start))return null;
+  return rows;
+}
+async function boundedFetch(url, options, ms) {
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),ms);
+  try{return await fetch(url,{...options,signal:ctl.signal});}
+  finally{clearTimeout(timer);}
+}
+async function fetchGeminiWithRetry(url, options, maxAttempts = 3, deadline=Date.now()+66000) {
   const retryable = new Set([408, 429, 500, 502, 503, 504]);
   let lastError;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const response = await fetch(url, options);
-      if (response.ok || !retryable.has(response.status) || attempt === maxAttempts - 1) return response;
+      const remaining=deadline-Date.now();
+      if(remaining<=1000)throw new Error('OCR deadline');
+      const response = await boundedFetch(url, options, Math.min(attempt===0?22000:10000,remaining));
+      if (response.ok || response.status===429 || !retryable.has(response.status) || attempt === maxAttempts - 1) return response;
     } catch (error) {
       lastError = error;
       if (attempt === maxAttempts - 1) throw error;
@@ -244,13 +285,14 @@ function geminiModels(env) {
   return custom.length ? custom : DEFAULT_GEMINI_MODELS;
 }
 // 混雑(503)・上限(429)・モデルなし(404)などのとき、次のモデルに切り替えて再試行する
-async function fetchGeminiWithFallback(models, options) {
+async function fetchGeminiWithFallback(models, options, deadline=Date.now()+66000) {
   const switchable = new Set([404, 429, 500, 502, 503, 504]);
   let lastResponse, lastError;
   for (let i = 0; i < models.length; i++) {
     const url = "https://generativelanguage.googleapis.com/v1beta/models/" + models[i] + ":generateContent";
     try {
-      const response = await fetchGeminiWithRetry(url, options, i === 0 ? 3 : 2);
+      if(deadline-Date.now()<=1000)throw new Error('OCR deadline');
+      const response = await fetchGeminiWithRetry(url, options, 1, deadline);
       if (response.ok || !switchable.has(response.status) || i === models.length - 1) return response;
       console.warn("Gemini model fallback", models[i], response.status);
       lastResponse = response;
@@ -267,6 +309,7 @@ async function handleTimetableOcr(request, env) {
   const origin = request.headers.get("origin");
   if (origin !== new URL(request.url).origin && origin !== GITHUB_PAGES_ORIGIN) return Response.json({ message: "この画面から送信してください。" }, { status: 403, headers });
   if (!env?.GEMINI_API_KEY) return Response.json({ message: "Gemini APIキーがWorkerに設定されていません。管理者がGEMINI_API_KEYを設定してください。" }, { status: 503, headers });
+  const ocrDeadline=Date.now()+85000;
   let input;
   try { input = await request.json(); } catch { return Response.json({ message: "画像情報を確認してください。" }, { status: 400, headers }); }
   const images = Array.isArray(input?.images) ? input.images.slice(0, 3) : [];
@@ -279,10 +322,10 @@ async function handleTimetableOcr(request, env) {
   if (env.GOOGLE_VISION_API_KEY) {
     try {
       const responses = await Promise.all(posters.map(async image => {
-        const response = await fetch("https://vision.googleapis.com/v1/images:annotate", {
+        const response = await boundedFetch("https://vision.googleapis.com/v1/images:annotate", {
           method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GOOGLE_VISION_API_KEY },
           body: JSON.stringify({ requests: [{ image: { content: image.data }, features: [{ type: "DOCUMENT_TEXT_DETECTION" }] }] })
-        });
+        }, 15000);
         const result = await response.json();
         if (!response.ok || result.responses?.[0]?.error) throw new Error(result.error?.message || result.responses?.[0]?.error?.message || "Cloud Vision OCRを利用できませんでした。");
         return result.responses?.[0]?.fullTextAnnotation?.text || "";
@@ -295,6 +338,8 @@ async function handleTimetableOcr(request, env) {
   }
 
   const artists = Array.isArray(input.artists) ? input.artists.map(x => String(x).trim()).filter(Boolean).slice(0, 80) : [];
+  const exactRows = visionUsed ? exactVisionSchedule(ocrTexts,artists) : null;
+  if(exactRows) return Response.json({rows:exactRows,visionUsed:true,visionWarning:"Cloud Visionの文字と出演者を照合しました。時刻は元画像で確認してください。"},{headers});
   const prompt = [
     "画像からライブイベントのタイムテーブルだけを読み取ってください。",
     "日本語の出演者名と各出演の開始・終了時刻を、画像のレイアウトと文字を見て抽出してください。",
@@ -321,10 +366,10 @@ async function handleTimetableOcr(request, env) {
           }, required: ["start", "end", "group", "minutes", "confidence", "needsReview"] } } }, required: ["rows"] }
         }
       })
-    });
+    }, ocrDeadline);
     result = await response.json();
   } catch {
-    return Response.json({ message: "Gemini APIに接続できませんでした。少し時間をおいて再試行してください。" }, { status: 502, headers });
+    return Response.json({ message: "画像認識APIが時間内に応答しませんでした。現在の表は保持されています。時間をおいて再試行するか、元画像から時刻を入力してください。" }, { status: 502, headers });
   }
   if (!response.ok) {
     const detail = String(result?.error?.message || "").replace(/\s+/g, " ").slice(0, 240);
